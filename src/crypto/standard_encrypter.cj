@@ -1,6 +1,3 @@
-/*
- * Copyright (c) Huawei Technologies Co., Ltd. 2022-2024. All rights reserved.
- */
 package zip4cj.crypto
 
 public class StandardEncrypter <: Encrypter {
@@ -37,18 +34,6 @@ public class StandardEncrypter <: Encrypter {
         encryptData(headerBytes)
     }
 
-    private func formatBytes(bytes: Array<Byte>): String {
-        var result = "["
-        for (i in 0..bytes.size) {
-            result += UInt32(UInt8(bytes[i])).toString()
-            if (i < bytes.size - 1) {
-                result += ","
-            }
-        }
-        result += "]"
-        return result
-    }
-
     public func encryptData(buff: Array<UInt8>): Int64 {
         return encryptData(buff, 0, buff.size)
     }
@@ -58,22 +43,6 @@ public class StandardEncrypter <: Encrypter {
             throw ZipException("invalid length specified to decrpyt data")
         }
 
-        // Print first few bytes before encryption
-        if (len > 0) {
-            var previewSize: Int64 = 16
-            if (len < 16) {
-                previewSize = len
-            }
-            var preview = "Before: ["
-            for (i in start..start + previewSize) {
-                preview += UInt32(buff[i]).toString()
-                if (i < start + previewSize - 1) {
-                    preview += ","
-                }
-            }
-            preview += "]"
-        }
-        
         for (i in start..start + len) {
             let val = buff[i]
             let decryptedByte = zipCryptoEngine.decryptByte()
@@ -81,23 +50,7 @@ public class StandardEncrypter <: Encrypter {
             zipCryptoEngine.updateKeys(val)
             buff[i] = temp_val
         }
-        
-        // Print first few bytes after encryption
-        if (len > 0) {
-            var previewSize: Int64 = 16
-            if (len < 16) {
-                previewSize = len
-            }
-            var preview = "After: ["
-            for (i in start..start + previewSize) {
-                preview += UInt32(buff[i]).toString()
-                if (i < start + previewSize - 1) {
-                    preview += ","
-                }
-            }
-            preview += "]"
-        }
-        
+
         return len
     }
 

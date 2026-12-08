@@ -1,6 +1,3 @@
-/*
- * Copyright (c) Huawei Technologies Co., Ltd. 2022-2024. All rights reserved.
- */
 package zip4cj.crypto
 
 public class StandardDecrypter <: Decrypter {
@@ -42,57 +39,14 @@ public class StandardDecrypter <: Decrypter {
         }
     }
 
-    private func formatBytes(bytes: Array<Byte>): String {
-        var result = "["
-        for (i in 0..bytes.size) {
-            result += UInt32(UInt8(bytes[i])).toString()
-            if (i < bytes.size - 1) {
-                result += ","
-            }
-        }
-        result += "]"
-        return result
-    }
-
     public func decryptData(buff: Array<UInt8>): Int64 {
-        if (buff.size > 0) {
-            var previewSize = 16
-            if (buff.size < 16) {
-                previewSize = buff.size
-            }
-            var preview = "Before: ["
-            for (i in 0..previewSize) {
-                preview += UInt32(buff[i]).toString()
-                if (i < previewSize - 1) {
-                    preview += ","
-                }
-            }
-            preview += "]"
-        }
-        
         for (i in 0..buff.size) {
             var val = buff[i]
             let decryptedVal = UInt8((val ^ zipCryptoEngine.decryptByte()) & 0xff)
             zipCryptoEngine.updateKeys(decryptedVal)
             buff[i] = decryptedVal
         }
-        
-        // Print first few bytes after decryption
-        if (buff.size > 0) {
-            var previewSize = 16
-            if (buff.size < 16) {
-                previewSize = buff.size
-            }
-            var preview = "After: ["
-            for (i in 0..previewSize) {
-                preview += UInt32(buff[i]).toString()
-                if (i < previewSize - 1) {
-                    preview += ","
-                }
-            }
-            preview += "]"
-        }
-        
+
         return buff.size
     }
 }

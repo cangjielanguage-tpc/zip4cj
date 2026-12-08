@@ -117,9 +117,9 @@ public class ZipInputStream <: InputStream & Resource {
             return
         }
         decompressedInputStream?.close()
-        // Here we fix the bug where the input stream is not completely closed. 
+        // Here we fix the bug where the input stream is not completely closed.
         // The corresponding issues can be found in Cangjie TPC/zip4cj/issues/27
-        inputStream.close() 
+        inputStream.close()
         this.streamClosed = true
     }
 
