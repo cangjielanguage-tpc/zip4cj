@@ -1,11 +1,12 @@
-/*
- * Copyright (c) Huawei Technologies Co., Ltd. 2022-2024. All rights reserved.
- */
 package zip4cj.io.inputstream
 
 let emptyArrayList = ArrayList<ExtraDataRecord>()
 
 public class HeaderReader {
+    // Upper bound for the bulk central-directory fast path: archives declaring
+    // a larger central directory fall back to the streaming per-field parser
+    // instead of trusting the declared size for a single allocation.
+    private static let MAX_BULK_CENTRAL_DIR_SIZE: Int64 = 16 * 1024 * 1024
     private var zipModel: ?ZipModel = None
     private let rawIO = RawIO()
     private let intBuff = Array<Byte>(4, repeat: 0)
@@ -81,6 +82,174 @@ public class HeaderReader {
     }
 
     private func readCentralDirectory(zip4cjRaf: RandomAccessFile, rawIO: RawIO): CentralDirectory {
+        var offSetStartCentralDir = HeaderUtil.getOffsetStartOfCentralDirectory(zipModel.getOrThrow())
+        var centralDirEntryCount = getNumberOfEntriesInCentralDirectory(zipModel.getOrThrow())
+        var centralDirSize = getCentralDirectorySize(zipModel.getOrThrow())
+
+        // Fast path: the (zip64-aware) EOCD locates the central directory as one
+        // contiguous region, so read it into memory with a single read(2) and
+        // parse it from the buffer. The previous field-by-field parser issued
+        // ~15 tiny reads (one syscall each) per entry; it stays as the fallback
+        // for archives whose size/offset fields are unusable, when the buffer
+        // parse fails, or when the declared size is implausibly large — the
+        // fast path would otherwise allocate attacker-controlled memory in
+        // one shot (guard: 16MiB, an order of magnitude above real archives;
+        // a 70000-entry zip64 central directory is ~4MiB).
+        if (centralDirSize > 0 && centralDirSize <= MAX_BULK_CENTRAL_DIR_SIZE &&
+            centralDirSize <= zip4cjRaf.length && offSetStartCentralDir >= 0 &&
+            offSetStartCentralDir <= zip4cjRaf.length - centralDirSize) {
+            try {
+                zip4cjRaf.seek(offSetStartCentralDir)
+                let centralDirectoryBuf = Array<Byte>(centralDirSize, repeat: 0)
+                zip4cjRaf.readFully(centralDirectoryBuf)
+                return parseCentralDirectory(centralDirectoryBuf, centralDirEntryCount)
+            } catch (e: Exception) {
+                // Deliberately swallowed: corrupted or short central directory
+                // falls back to the streaming per-field parser, whose errors
+                // surface with the same messages as the baseline parser.
+            }
+        }
+        return readCentralDirectoryPerField(zip4cjRaf, rawIO)
+    }
+
+    // Parses a central directory previously read into one contiguous buffer.
+    // Field layout is identical to readCentralDirectoryPerField; only the data
+    // source differs (a memory cursor instead of per-field file reads).
+    private func parseCentralDirectory(centralDirectoryBuf: Array<Byte>, entryCount: Int64): CentralDirectory {
+        var centralDirectory = CentralDirectory()
+        var fileHeaders = ArrayList<FileHeader>()
+        var pos: Int64 = 0
+
+        for (i in 0..entryCount) {
+            // 46 is the size of the fixed part of a central directory entry.
+            if (pos + 46 > centralDirectoryBuf.size) {
+                throw ZipException("Expected central directory entry not found (#${i+1})")
+            }
+            var fileHeader = FileHeader()
+            if (Int64(rawIO.readIntLittleEndian(centralDirectoryBuf, pos)) != HeaderSignature.CENTRAL_DIRECTORY.getValue()) {
+                throw ZipException("Expected central directory entry not found (#${i+1})")
+            }
+            pos += 4
+            fileHeader.setSignature(HeaderSignature.CENTRAL_DIRECTORY)
+            fileHeader.setVersionMadeBy(rawIO.readShortLittleEndian(centralDirectoryBuf, pos))
+            pos += 2
+            fileHeader.setVersionNeededToExtract(rawIO.readShortLittleEndian(centralDirectoryBuf, pos))
+            pos += 2
+
+            let generalPurposeFlags = Array<Byte>(2, repeat: 0)
+            ArrayCopy(centralDirectoryBuf, pos, generalPurposeFlags, 0, 2)
+            fileHeader.setEncrypted(BitUtils.isBitSet(generalPurposeFlags[0], 0))
+            fileHeader.setDataDescriptorExists(BitUtils.isBitSet(generalPurposeFlags[0], 3))
+            fileHeader.setFileNameUTF8Encoded(BitUtils.isBitSet(generalPurposeFlags[1], 3))
+            fileHeader.setGeneralPurposeFlag(generalPurposeFlags)
+            pos += 2
+
+            fileHeader.setCompressionMethod(
+                CompressionMethod.getCompressionMethodFromCode(rawIO.readShortLittleEndian(centralDirectoryBuf, pos)))
+            pos += 2
+            fileHeader.setLastModifiedTime(Int64(rawIO.readIntLittleEndian(centralDirectoryBuf, pos)))
+            pos += 4
+
+            fileHeader.setCrc(readUint32LittleEndianAsLong(centralDirectoryBuf, pos))
+            pos += 4
+            fileHeader.setCompressedSize(readUint32LittleEndianAsLong(centralDirectoryBuf, pos))
+            pos += 4
+            fileHeader.setUncompressedSize(readUint32LittleEndianAsLong(centralDirectoryBuf, pos))
+            pos += 4
+
+            let fileNameLength = Int64(rawIO.readShortLittleEndian(centralDirectoryBuf, pos))
+            pos += 2
+            fileHeader.setFileNameLength(fileNameLength)
+            fileHeader.setExtraFieldLength(rawIO.readShortLittleEndian(centralDirectoryBuf, pos))
+            pos += 2
+            let fileCommentLength = rawIO.readShortLittleEndian(centralDirectoryBuf, pos)
+            pos += 2
+            fileHeader.setFileCommentLength(fileCommentLength)
+            fileHeader.setDiskNumberStart(Int64(rawIO.readShortLittleEndian(centralDirectoryBuf, pos)))
+            pos += 2
+
+            let internalFileAttributes = Array<Byte>(2, repeat: 0)
+            ArrayCopy(centralDirectoryBuf, pos, internalFileAttributes, 0, 2)
+            fileHeader.setInternalFileAttributes(internalFileAttributes)
+            pos += 2
+
+            let externalFileAttributes = Array<Byte>(4, repeat: 0)
+            ArrayCopy(centralDirectoryBuf, pos, externalFileAttributes, 0, 4)
+            fileHeader.setExternalFileAttributes(externalFileAttributes)
+            pos += 4
+
+            fileHeader.setOffsetLocalHeader(readUint32LittleEndianAsLong(centralDirectoryBuf, pos))
+            pos += 4
+
+            if (fileNameLength > 0) {
+                if (pos + fileNameLength > centralDirectoryBuf.size) {
+                    throw ZipException("Expected central directory entry not found (#${i+1})")
+                }
+                let fileNameBuff = Array<Byte>(fileNameLength, repeat: 0)
+                ArrayCopy(centralDirectoryBuf, pos, fileNameBuff, 0, fileNameLength)
+                pos += fileNameLength
+                fileHeader.setFileName(
+                    HeaderUtil.decodeStringWithCharset(fileNameBuff, fileHeader.isFileNameUTF8Encoded()))
+            } else {
+                throw ZipException("Invalid entry name in file header")
+            }
+            fileHeader.setDirectory(
+                isDirectory(fileHeader.getExternalFileAttributes().getOrThrow(), fileHeader.getFileName()))
+            pos = readExtraDataRecords(centralDirectoryBuf, pos, Int64(fileHeader.getExtraFieldLength()), fileHeader)
+            readZip64ExtendedInfo(fileHeader, rawIO)
+            readAesExtraDataRecord(fileHeader, rawIO)
+            if (fileCommentLength > 0) {
+                let fileCommentBuff = Array<Byte>(Int64(fileCommentLength), repeat: 0)
+                ArrayCopy(centralDirectoryBuf, pos, fileCommentBuff, 0, Int64(fileCommentLength))
+                pos += Int64(fileCommentLength)
+                fileHeader.setFileComment(
+                    HeaderUtil.decodeStringWithCharset(fileCommentBuff, fileHeader.isFileNameUTF8Encoded()))
+            }
+            if (fileHeader.isEncrypted()) {
+                if (let Some(_) <- fileHeader.getAesExtraDataRecord()) {
+                    fileHeader.setEncryptionMethod(EncryptionMethod.AES)
+                } else {
+                    fileHeader.setEncryptionMethod(EncryptionMethod.ZIP_STANDARD)
+                }
+            }
+            fileHeaders.add(fileHeader)
+        }
+
+        centralDirectory.setFileHeaders(fileHeaders)
+
+        // Optional digital signature right after the last entry. The streaming
+        // parser reads it from the file cursor; here it comes from the buffer tail.
+        if (pos + 4 <= centralDirectoryBuf.size &&
+            Int64(rawIO.readIntLittleEndian(centralDirectoryBuf, pos)) == HeaderSignature.DIGITAL_SIGNATURE.getValue()) {
+            let digitalSignature = DigitalSignature()
+            digitalSignature.setSignature(HeaderSignature.DIGITAL_SIGNATURE)
+            pos += 4
+            digitalSignature.setSizeOfData(rawIO.readShortLittleEndian(centralDirectoryBuf, pos))
+            pos += 2
+            if (digitalSignature.getSizeOfData() > 0) {
+                let signatureDataBuff = Array<Byte>(Int64(digitalSignature.getSizeOfData()), repeat: 0)
+                ArrayCopy(centralDirectoryBuf, pos, signatureDataBuff, 0, Int64(digitalSignature.getSizeOfData()))
+                digitalSignature.setSignatureData(String.fromUtf8(signatureDataBuff))
+            }
+        }
+
+        return centralDirectory
+    }
+
+    // Zero-extends an unsigned 32-bit little-endian field into Int64, matching
+    // the previous readFully(intBuff) + readLongLittleEndian(intBuff, 0) pattern.
+    private func readUint32LittleEndianAsLong(buff: Array<Byte>, pos: Int64): Int64 {
+        return Int64(rawIO.readIntLittleEndian(buff, pos)) & 0xFFFFFFFF
+    }
+
+    private func getCentralDirectorySize(zipModel: ZipModel): Int64 {
+        if (zipModel.isZip64Format()) {
+            return zipModel.getZip64EndOfCentralDirectoryRecord().getSizeOfCentralDirectory()
+        }
+        return Int64(zipModel.getEndOfCentralDirectoryRecord().getSizeOfCentralDirectory())
+    }
+
+    private func readCentralDirectoryPerField(zip4cjRaf: RandomAccessFile, rawIO: RawIO): CentralDirectory {
         var centralDirectory = CentralDirectory()
         var fileHeaders = ArrayList<FileHeader>()
 
@@ -155,9 +324,9 @@ public class HeaderReader {
             }
             if (fileHeader.isEncrypted()) {
                 if (let Some(_) <- fileHeader.getAesExtraDataRecord()) {
-                    fileHeader.setEncryptionMethod(EncryptionMethod.ZIP_STANDARD)
-                } else {
                     fileHeader.setEncryptionMethod(EncryptionMethod.AES)
+                } else {
+                    fileHeader.setEncryptionMethod(EncryptionMethod.ZIP_STANDARD)
                 }
             }
             fileHeaders.add(fileHeader)
@@ -189,14 +358,6 @@ public class HeaderReader {
         fileHeader.setExtraDataRecords(readExtraDataRecords(zip4cjRaf, extraFieldLength))
     }
 
-    private func readExtraDataRecords(inputStream: InputStream, localFileHeader: LocalFileHeader) {
-        var extraFieldLength: Int64 = Int64(localFileHeader.getExtraFieldLength())
-        if (extraFieldLength <= 0) {
-            return
-        }
-        localFileHeader.setExtraDataRecords(readExtraDataRecords(inputStream, extraFieldLength))
-    }
-
     private func readExtraDataRecords(zip4cjRaf: RandomAccessFile, extraFieldLength: Int64): ?ArrayList<ExtraDataRecord> {
         var extraFieldBuf = Array<Byte>(1, repeat: 0)
         if (extraFieldLength < 4) {
@@ -222,21 +383,24 @@ public class HeaderReader {
         }
     }
 
-    private func readExtraDataRecords(inputStream: InputStream, extraFieldLength: Int64): ?ArrayList<ExtraDataRecord> {
-        var extraFieldBuf = Array<Byte>(1, repeat: 0)
-        if (extraFieldLength < 4) {
-            if (extraFieldLength > 0) {
-                for (_ in 0..extraFieldLength) {
-                    inputStream.read(extraFieldBuf)
-                }
-            }
+    // Buffer-backed equivalent of readExtraDataRecords(RandomAccessFile, FileHeader):
+    // takes the extra-field block from an in-memory central directory buffer
+    // instead of reading it from the file. Returns the position after the block.
+    private func readExtraDataRecords(buff: Array<Byte>, pos: Int64, extraFieldLength: Int64,
+        fileHeader: FileHeader): Int64 {
+        if (extraFieldLength <= 0) {
+            return pos
+        }
+        fileHeader.setExtraDataRecords(readExtraDataRecords(buff, pos, extraFieldLength))
+        return pos + extraFieldLength
+    }
 
+    private func readExtraDataRecords(buff: Array<Byte>, pos: Int64, extraFieldLength: Int64): ?ArrayList<ExtraDataRecord> {
+        if (extraFieldLength < 4) {
             return None
         }
-
-        extraFieldBuf = Array<Byte>(extraFieldLength, repeat: 0)
-        Zip4cjUtil.readFully(inputStream, extraFieldBuf)
-
+        let extraFieldBuf = Array<Byte>(extraFieldLength, repeat: 0)
+        ArrayCopy(buff, pos, extraFieldBuf, 0, extraFieldLength)
         try {
             return parseExtraDataRecords(extraFieldBuf, extraFieldLength)
         } catch (e: Exception) {
@@ -460,54 +624,80 @@ public class HeaderReader {
     }
 
     public func readLocalFileHeader(inputStream: InputStream): ?LocalFileHeader {
-        var localFileHeader = LocalFileHeader()
-        let intBuff = Array<Byte>(4, repeat: 0)
-
-        //signature
-        var sig = rawIO.readIntLittleEndian(inputStream)
+        // Bulk local-header parse. The previous version issued ~15 stream
+        // reads (one syscall each through the stream stack) for the fixed
+        // part alone; now the signature, the remaining 26 fixed bytes and
+        // the name+extra block are read with three bulk reads, then parsed
+        // in memory from the buffers. With the prefetching
+        // PushbackInputStream the whole header costs a single underlying
+        // read. Field layout mirrors readCentralDirectoryPerField.
+        let sigBuff = Array<Byte>(4, repeat: 0)
+        let sigRead = Zip4cjUtil.readFully(inputStream, sigBuff, 0, 4)
+        if (sigRead != 4) {
+            // Mirrors RawIO.readFully: a short signature read (empty stream,
+            // truncated archive) fails loudly instead of silently ending the
+            // entry stream.
+            throw ZipException("Could not fill buffer")
+        }
+        var sig = rawIO.readIntLittleEndian(sigBuff, 0)
         if (sig == Int32(HeaderSignature.TEMPORARY_SPANNING_MARKER.getValue())) {
-            sig = rawIO.readIntLittleEndian(inputStream)
+            if (Zip4cjUtil.readFully(inputStream, sigBuff, 0, 4) != 4) {
+                throw ZipException("Could not read enough bytes for local file header signature")
+            }
+            sig = rawIO.readIntLittleEndian(sigBuff, 0)
         }
         if (sig != Int32(HeaderSignature.LOCAL_FILE_HEADER.getValue())) {
             return None
         }
+
+        var localFileHeader = LocalFileHeader()
         localFileHeader.setSignature(HeaderSignature.LOCAL_FILE_HEADER)
-        localFileHeader.setVersionNeededToExtract(rawIO.readShortLittleEndian(inputStream))
+
+        // The 26 fixed bytes after the signature: version(2) flags(2)
+        // method(2) time(4) crc(4) csize(4) usize(4) nameLen(2) extraLen(2).
+        // Zip4cjUtil.readFully throws on short reads, so a truncated stream
+        // fails loudly here instead of parsing zero-filled fields.
+        let rest = Array<Byte>(26, repeat: 0)
+        Zip4cjUtil.readFully(inputStream, rest)
+
+        localFileHeader.setVersionNeededToExtract(rawIO.readShortLittleEndian(rest, 0))
 
         let generalPurposeFlags = Array<Byte>(2, repeat: 0)
-        if (Zip4cjUtil.readFully(inputStream, generalPurposeFlags) != 2) {
-            throw ZipException("Could not read enough bytes for generalPurposeFlags")
-        }
+        ArrayCopy(rest, 2, generalPurposeFlags, 0, 2)
         localFileHeader.setEncrypted(BitUtils.isBitSet(generalPurposeFlags[0], 0))
         localFileHeader.setDataDescriptorExists(BitUtils.isBitSet(generalPurposeFlags[0], 3))
         localFileHeader.setFileNameUTF8Encoded(BitUtils.isBitSet(generalPurposeFlags[1], 3))
-        localFileHeader.setGeneralPurposeFlag(generalPurposeFlags.clone())
+        localFileHeader.setGeneralPurposeFlag(generalPurposeFlags)
 
         localFileHeader.setCompressionMethod(
-            CompressionMethod.getCompressionMethodFromCode(rawIO.readShortLittleEndian(inputStream)))
-        localFileHeader.setLastModifiedTime(Int64(rawIO.readIntLittleEndian(inputStream)))
+            CompressionMethod.getCompressionMethodFromCode(rawIO.readShortLittleEndian(rest, 4)))
+        localFileHeader.setLastModifiedTime(Int64(rawIO.readIntLittleEndian(rest, 6)))
 
-        Zip4cjUtil.readFully(inputStream, intBuff)
-        localFileHeader.setCrc(rawIO.readLongLittleEndian(intBuff, 0))
+        localFileHeader.setCrc(readUint32LittleEndianAsLong(rest, 10))
+        localFileHeader.setCompressedSize(readUint32LittleEndianAsLong(rest, 14))
+        localFileHeader.setUncompressedSize(readUint32LittleEndianAsLong(rest, 18))
 
-        localFileHeader.setCompressedSize(rawIO.readLongLittleEndian(inputStream, 4))
-        localFileHeader.setUncompressedSize(rawIO.readLongLittleEndian(inputStream, 4))
+        var fileNameLength = Int64(rawIO.readShortLittleEndian(rest, 22))
+        localFileHeader.setFileNameLength(fileNameLength)
+        localFileHeader.setExtraFieldLength(rawIO.readShortLittleEndian(rest, 24))
 
-        var fileNameLength = rawIO.readShortLittleEndian(inputStream)
-        localFileHeader.setFileNameLength(Int64(fileNameLength))
-        localFileHeader.setExtraFieldLength(rawIO.readShortLittleEndian(inputStream))
-
-        if (fileNameLength > 0) {
-            let fileNameBuf = Array<Byte>(Int64(fileNameLength), repeat: 0)
-            Zip4cjUtil.readFully(inputStream, fileNameBuf)
-
-            var fileName = HeaderUtil.decodeStringWithCharset(fileNameBuf, localFileHeader.isFileNameUTF8Encoded())
-            localFileHeader.setFileName(fileName)
-            localFileHeader.setDirectory(fileName.endsWith("/") || fileName.endsWith("\\"))
-        } else {
+        if (fileNameLength <= 0) {
             throw ZipException("Invalid entry name in local file header")
         }
-        this.readExtraDataRecords(inputStream, localFileHeader)
+
+        // Name and extra-field block in one bulk read; readFully throws on
+        // short reads, so a truncated stream fails loudly.
+        let tailLength = fileNameLength + Int64(localFileHeader.getExtraFieldLength())
+        let tail = Array<Byte>(tailLength, repeat: 0)
+        Zip4cjUtil.readFully(inputStream, tail)
+
+        let fileName = HeaderUtil.decodeStringWithCharset(tail[0..fileNameLength],
+            localFileHeader.isFileNameUTF8Encoded())
+        localFileHeader.setFileName(fileName)
+        localFileHeader.setDirectory(fileName.endsWith("/") || fileName.endsWith("\\"))
+
+        localFileHeader.setExtraDataRecords(readExtraDataRecords(tail, fileNameLength,
+            Int64(localFileHeader.getExtraFieldLength())))
         this.readZip64ExtendedInfo(localFileHeader, rawIO)
         this.readAesExtraDataRecord(localFileHeader, rawIO)
 

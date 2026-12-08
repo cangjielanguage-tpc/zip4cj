@@ -1,3 +1,12 @@
+## 1.0.10
+- 依赖包zlib4cj的版本由v1.3.0更新为v1.3.1
+- 输入流热路径性能优化：解密零拷贝、中央目录/LocalFileHeader 整块读+内存解析(16MiB 上限, 超限回退逐字段解析)、CRC32 slicing-by-8 查表、非分卷归档条目流共享只读句柄
+- 修正中央目录 EncryptionMethod 映射(基线沿袭缺陷)：AES extra data record(0x9901)存在上报 AES，否则上报 ZIP_STANDARD
+- 行为变更：ZipFile.close() 在清理失败时可能抛出异常；已关闭实例调用 getInputStream() 抛出 ZipException("zip file is closed")（此前关闭后仍可重新打开句柄）
+- 归档修改操作(addFile/addFiles/addFolder/addStream/removeFile(s)/setComment/mergeSplitFiles)前使缓存的共享只读句柄失效，重写后 getInputStream() 读取新文件内容
+- 修复 inflater pushback 回退切片：按最近一次原始读批长度截取
+- ELF 目标(linux-gnu/linux-ohos)链接加固 -z relro -z now -z noexecstack
+
 ## 1.0.9
 - 依赖包zlib4cj的版本更新为v1.3.0
 

@@ -1,16 +1,18 @@
-/*
- * Copyright (c) Huawei Technologies Co., Ltd. 2022-2024. All rights reserved.
- */
 package zip4cj.io.inputstream
 
 abstract class ICipherInputStream <: InputStream & Resource {
     protected open func endOfEntryReached(inputStream: InputStream, numberOfBytesPushedBack: Int64): Unit
     public func getLastReadRawDataCache(): Array<Byte>
+    public func getLastReadRawDataCacheLen(): Int64
 }
 
 abstract class CipherInputStream<T> <: ICipherInputStream where T <: Decrypter {
     protected var zipEntryInputStream: ZipEntryInputStream
     protected var lastReadRawDataCache: Array<Byte> = InternalZipConstants.NULL_BYTE_ARRAY
+    // Number of raw bytes actually held in lastReadRawDataCache by the most
+    // recent cacheRawData() call, i.e. the size of the last raw read batch.
+    // Consumers (pushBackInputStreamIfNecessary) slice the cache tail with it.
+    private var lastReadRawDataCacheLen: Int64 = 0
     protected var singleByteBuffer: Array<Byte> = Array<Byte>(1, repeat: 0)
     protected var localFileHeader: LocalFileHeader
     protected var password: ?Array<Rune>
@@ -43,50 +45,10 @@ abstract class CipherInputStream<T> <: ICipherInputStream where T <: Decrypter {
         var readLen = Zip4cjUtil.readFully(zipEntryInputStream, b, off, len)
         if (readLen > 0) {
             cacheRawData(b, readLen)
-            // Print first few bytes before decryption
-            if (readLen > 0) {
-                var previewSize: Int64 = 16
-                if (readLen < 16) {
-                    previewSize = readLen
-                }
-                var preview = "Before decrypt: ["
-                for (i in off..off + previewSize) {
-                    preview += UInt32(UInt8(b[i])).toString()
-                    if (i < off + previewSize - 1) {
-                        preview += ","
-                    }
-                }
-                preview += "]"
-            }
-            
-            // Convert Array<Byte> to Array<UInt8> for decrypter
-            var uint8Buff = Array<UInt8>(readLen, repeat: 0)
-            for (i in 0..readLen) {
-                uint8Buff[i] = UInt8(b[off + i])
-            }
-            
-            decrypter.decryptData(uint8Buff)
-            
-            // Copy back to original array
-            for (i in 0..readLen) {
-                b[off + i] = UInt8(uint8Buff[i])
-            }
-            
-            // Print first few bytes after decryption
-            if (readLen > 0) {
-                var previewSize: Int64 = 16
-                if (readLen < 16) {
-                    previewSize = readLen
-                }
-                var preview = "After decrypt: ["
-                for (i in off..off + previewSize) {
-                    preview += UInt32(UInt8(b[i])).toString()
-                    if (i < off + previewSize - 1) {
-                        preview += ","
-                    }
-                }
-                preview += "]"
-            }
+            // Byte is a typealias of UInt8, so the buffer is handed to the
+            // decrypter directly as a zero-copy slice view; the decrypter
+            // mutates it in place, which also lands in b.
+            decrypter.decryptData(b[off..off + readLen])
         }
         return readLen
     }
@@ -108,6 +70,10 @@ abstract class CipherInputStream<T> <: ICipherInputStream where T <: Decrypter {
         return lastReadRawDataCache
     }
 
+    public func getLastReadRawDataCacheLen(): Int64 {
+        return lastReadRawDataCacheLen
+    }
+
     protected func readRaw(b: Array<Byte>): Int64 {
         return zipEntryInputStream.readRawFully(b)
     }
@@ -115,6 +81,7 @@ abstract class CipherInputStream<T> <: ICipherInputStream where T <: Decrypter {
     private func cacheRawData(b: Array<Byte>, len: Int64): Unit {
         if (!lastReadRawDataCache.isEmpty()) {
             b.copyTo(lastReadRawDataCache, 0, 0, len)
+            lastReadRawDataCacheLen = len
         }
     }
 
