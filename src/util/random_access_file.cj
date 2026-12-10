@@ -1,6 +1,3 @@
-/*
- * Copyright (c) Huawei Technologies Co., Ltd. 2022-2024. All rights reserved.
- */
 package zip4cj.util
 
 public open class RandomAccessFile <: Resource {
@@ -59,12 +56,14 @@ public open class RandomAccessFile <: Resource {
     }
 
     public open func readFully(b: Array<Byte>): Unit {
-        if (b.size == 0) {
-            return
-        }
-        var see = this.rawFile.read(b)
-        if (see >= 0) {
-            this.postion_ += see
+        var off: Int64 = 0
+        while (off < b.size) {
+            let n = this.rawFile.read(b[off..b.size])
+            if (n <= 0) {
+                break 
+            } // EOF
+            this.postion_ += n
+            off += n
         }
     }
 

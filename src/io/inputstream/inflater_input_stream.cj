@@ -1,6 +1,3 @@
-/*
- * Copyright (c) Huawei Technologies Co., Ltd. 2022-2024. All rights reserved.
- */
 package zip4cj.io.inputstream
 
 
@@ -8,9 +5,6 @@ package zip4cj.io.inputstream
 class InflaterInputStream <: DecompressedInputStream {
     private var inflater: Zlib4cjInflaterInputStream
     private var buff: Array<Byte>
-    private var singleByteBuffer = Array<Byte>(1, repeat: 0)
-    private var len: Int64 = 0
-    private var inputLen: Int64 = 0
 
     public init(cipherInputStream: ICipherInputStream, bufferSize: Int64) {
         super(cipherInputStream)
@@ -30,8 +24,13 @@ class InflaterInputStream <: DecompressedInputStream {
     public func pushBackInputStreamIfNecessary(pushbackInputStream: InputStream): Int64 {
         let n = this.inflater.getRemaining()
         if (n > 0) {
+            // Push back the unconsumed tail of the last raw read batch: the
+            // bytes the inflater read past the deflate stream end (e.g. the
+            // data descriptor of the next entry). The batch length comes from
+            // the cipher stream, since zlib only exposes the unconsumed count.
             let rawDataCache = getLastReadRawDataCache()
-            (pushbackInputStream as PushbackInputStream).getOrThrow().unread(rawDataCache[inputLen - n..inputLen])
+            let cacheLen = getLastReadRawDataCacheLen()
+            (pushbackInputStream as PushbackInputStream).getOrThrow().unread(rawDataCache[cacheLen - n..cacheLen])
         }
         return n
     }

@@ -1,14 +1,15 @@
-/*
- * Copyright (c) Huawei Technologies Co., Ltd. 2022-2024. All rights reserved.
- */
 package zip4cj.io.inputstream
+
+import std.sync.Mutex
 
 public class UnzipUtil {
     private init() {}
-    public static func createZipInputStream(zipModel: ZipModel, fileHeader: FileHeader, password: ?Array<Rune>): ZipInputStream {
+    public static func createZipInputStream(zipModel: ZipModel, fileHeader: FileHeader, password: ?Array<Rune>,
+        sharedRandomAccessFile!: ?RandomAccessFile = None, sharedFileLock!: ?Mutex = None): ZipInputStream {
         var splitInputStream: ?SplitFileInputStream = None
         try {
-            let split = createSplitInputStream(zipModel)
+            let split = createSplitInputStream(zipModel, sharedRandomAccessFile: sharedRandomAccessFile,
+                sharedFileLock: sharedFileLock)
             splitInputStream = split
             split.prepareExtractionForFileHeader(fileHeader)
             let zipInputStream = ZipInputStream(split, password: password)
@@ -33,14 +34,25 @@ public class UnzipUtil {
         }
     }
 
-    public static func createSplitInputStream(zipModel: ZipModel): SplitFileInputStream {
+    public static func createSplitInputStream(zipModel: ZipModel, sharedRandomAccessFile!: ?RandomAccessFile = None,
+        sharedFileLock!: ?Mutex = None): SplitFileInputStream {
         let zipFile = zipModel.getZipFile()
         if (zipFile.fileName.endsWith(InternalZipConstants.SEVEN_ZIP_SPLIT_FILE_EXTENSION_PATTERN)) {
             return NumberedSplitFileInputStream(zipFile)
         }
 
+        // Non-split archives read through the ZipFile-owned shared handle so
+        // that getInputStream() no longer re-opens the zip file for every
+        // entry. Split archives keep per-stream handles because reading them
+        // switches between files.
+        if (let Some(raf) <- sharedRandomAccessFile) {
+            if (let Some(lock) <- sharedFileLock && !zipModel.isSplitArchive()) {
+                return SharedRandomAccessInputStream(raf, lock)
+            }
+        }
+
         return ZipStandardSplitFileInputStream(zipFile, zipModel.isSplitArchive(),
             Int64(zipModel.getEndOfCentralDirectoryRecord().getNumberOfThisDisk()))
-        
+
     }
 }

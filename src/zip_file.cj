@@ -1,6 +1,3 @@
-/*
- * Copyright (c) Huawei Technologies Co., Ltd. 2022-2025. All rights reserved.
- */
 package zip4cj
 
 import std.io.InputStream
@@ -9,6 +6,8 @@ import std.fs.exists
 import std.fs.canonicalize
 import std.fs.Path
 import std.fs.FileInfo
+import std.fs.OpenMode
+import std.sync.Mutex
 import std.collection.Map
 
 public import zip4cj.io.inputstream.*
@@ -50,6 +49,12 @@ public class ZipFile <: Resource {
     private var executorService: ?ExecutorService = None
     private var bufferSize: Int64 = InternalZipConstants.BUFF_SIZE
     private let openInputStreams = ArrayList<Resource>()
+    // Shared read-only handle used by all entry streams of non-split archives.
+    // Opened lazily on the first getInputStream() call instead of once per
+    // call; entry streams seek/read it concurrently, so access is guarded by
+    // the lock below (mirrors java.util.zip.ZipFile's single shared raf).
+    private var sharedRandomAccessFile: ?RandomAccessFile = None
+    private let sharedRandomAccessFileLock = Mutex()
     private var useUtf8CharsetForPasswords = InternalZipConstants.USE_UTF8_FOR_PASSWORD_ENCODING_DECODING
 
     public init(zipFile: String) {
@@ -80,13 +85,33 @@ public class ZipFile <: Resource {
     }
 
     ~init() {
-        for (i in 0..openInputStreams.size) {
-            openInputStreams[i].close()
+        // Finalizer cannot propagate errors: same guaranteed-cleanup order as
+        // close(), with failures swallowed best-effort.
+        synchronized(sharedRandomAccessFileLock) {
+            for (i in 0..openInputStreams.size) {
+                try {
+                    openInputStreams[i].close()
+                } catch (e: Exception) {
+                    // Best-effort in a finalizer.
+                }
+            }
+            this.openInputStreams.clear()
+            if (let Some(v) <- this.sharedRandomAccessFile) {
+                try {
+                    v.close()
+                } catch (e: Exception) {
+                    // Best-effort in a finalizer.
+                }
+                this.sharedRandomAccessFile = None
+            }
         }
-        this.openInputStreams.clear()
         if (let Some(v) <- this.executorService) {
-            v.close()
-        } 
+            try {
+                v.close()
+            } catch (e: Exception) {
+                // Best-effort in a finalizer.
+            }
+        }
     }
 
     public func createSplitZipFile(
@@ -203,6 +228,7 @@ public class ZipFile <: Resource {
         if (exists(zipFile) && zipModel.isSplitArchive()) {
             throw ZipException("Zip file already exists. Zip file format does not allow updating split/spanned files")
         }
+        invalidateSharedRandomAccessFile()
         AddFilesToZipTask(zipModel, password, headerWriter, buildAsyncParameters()).execute(
             AddFilesToZipTaskParameters(filesToAdd, parameters, buildConfig()))
     }
@@ -224,6 +250,7 @@ public class ZipFile <: Resource {
                     "This is a split archive. Zip file format does not allow updating split/spanned files")
             }
         }
+        invalidateSharedRandomAccessFile()
         AddFolderToZipTask(zipModel, password, headerWriter, buildAsyncParameters()).execute(
             AddFolderToZipTaskParameters(folderToAdd, parameters, buildConfig()))
     }
@@ -234,6 +261,7 @@ public class ZipFile <: Resource {
         if (exists(zipFile) && zipModel.isSplitArchive()) {
             throw ZipException("Zip file already exists. Zip file format does not allow updating split/spanned files")
         }
+        invalidateSharedRandomAccessFile()
         AddStreamToZipTask(zipModel, password, headerWriter, buildAsyncParameters()).execute(
             AddStreamToZipTaskParameters(inputStream, parameters, buildConfig()))
     }
@@ -372,6 +400,7 @@ public class ZipFile <: Resource {
         if (zipModel.isSplitArchive()) {
             throw ZipException("Zip file format does not allow updating split/spanned files")
         }
+        invalidateSharedRandomAccessFile()
         RemoveFilesFromZipTask(zipModel, headerWriter, buildAsyncParameters()).execute(
             RemoveFilesFromZipTaskParameters(fileNames, buildConfig()))
     }
@@ -415,6 +444,7 @@ public class ZipFile <: Resource {
         if (this.isNullzipModel) {
             throw ZipException("zip model is None, corrupt zip file?")
         }
+        invalidateSharedRandomAccessFile()
         MergeSplitZipFileTask(zipModel, buildAsyncParameters()).execute(
             MergeSplitZipFileTaskParameters(outputZipFile, buildConfig()))
     }
@@ -424,6 +454,7 @@ public class ZipFile <: Resource {
             throw ZipException("zip file does not exist, cannot set comment for zip file")
         }
         readZipInfo()
+        invalidateSharedRandomAccessFile()
         SetCommentTask(zipModel, buildAsyncParameters()).execute(
             SetCommentTaskTaskParameters(comment, buildConfig()))
     }
@@ -442,9 +473,53 @@ public class ZipFile <: Resource {
         if (isNullzipModel) {
             throw ZipException("zip model is None, cannot get inputstream")
         }
-        var zipInputStream = UnzipUtil.createZipInputStream(zipModel, fileHeader, password)
-        openInputStreams.add(zipInputStream)
-        return zipInputStream
+        // Non-split archives share one read-only handle across all entry
+        // streams, so the zip file is opened once instead of once per entry;
+        // split archives keep opening per-stream handles (reading them
+        // switches between files).
+        // Lifecycle serialization with close(): isClose is checked and the
+        // stream registered under the same mutex close() holds, so a close()
+        // completing in between can neither lazily re-open a handle on a
+        // closed instance nor leave a registered stream unowned. (A lock-free
+        // pre-check here would read isClose unguarded — deliberately omitted.)
+        synchronized(sharedRandomAccessFileLock) {
+            if (isClose) {
+                throw ZipException("zip file is closed")
+            }
+            var zipInputStream = UnzipUtil.createZipInputStream(zipModel, fileHeader, password,
+                sharedRandomAccessFile: getSharedRandomAccessFileLocked(),
+                sharedFileLock: sharedRandomAccessFileLock)
+            openInputStreams.add(zipInputStream)
+            return zipInputStream
+        }
+    }
+
+    // Caller must hold sharedRandomAccessFileLock.
+    private func getSharedRandomAccessFileLocked(): RandomAccessFile {
+        if (isClose) {
+            throw ZipException("zip file is closed")
+        }
+        if (let Some(v) <- sharedRandomAccessFile) {
+            return v
+        }
+        let raf = RandomAccessFile(this.zipFile, OpenMode.Read)
+        this.sharedRandomAccessFile = raf
+        return raf
+    }
+
+    // Modify operations rewrite the archive via temp file + rename, which
+    // unlinks the inode the cached shared read-only handle points at; keeping
+    // the cached handle would read the OLD file with the NEW offsets. Drop it
+    // before the rewrite so the next getInputStream() re-opens the rewritten
+    // file. This also releases the handle before remove(zipFile), which would
+    // otherwise fail on platforms without delete-while-open (Windows).
+    private func invalidateSharedRandomAccessFile(): Unit {
+        synchronized(sharedRandomAccessFileLock) {
+            if (let Some(v) <- this.sharedRandomAccessFile) {
+                v.close()
+                this.sharedRandomAccessFile = None
+            }
+        }
     }
 
     public func isValidZipFile(): Bool {
@@ -467,17 +542,58 @@ public class ZipFile <: Resource {
     }
 
     public func close(): Unit {
-        if (isClose) {
-            return
+        // Whole-cleanup mutual exclusion with getInputStream(): a concurrent
+        // call either completes registration before close starts (its stream
+        // is closed here) or is rejected by the in-lock isClose check.
+        // Stream closes and the shared-handle close never acquire this mutex,
+        // so holding it across the cleanup cannot deadlock. executorService
+        // close stays OUTSIDE on purpose: async tasks acquire this mutex on
+        // every read; waiting for them while holding the lock would deadlock.
+        // isClose is set first, so a throw mid-cleanup would make every later
+        // close() call return early and leak the shared handle for good:
+        // close every stream even if one close() fails, remember the first
+        // error, run the remaining cleanup unconditionally, and rethrow the
+        // aggregated error only after everything (executorService included)
+        // has been shut down.
+        var firstError: ?Exception = None
+        synchronized(sharedRandomAccessFileLock) {
+            if (isClose) {
+                return
+            }
+            this.isClose = true
+            for (i in 0..openInputStreams.size) {
+                try {
+                    openInputStreams[i].close()
+                } catch (e: Exception) {
+                    if (firstError.isNone()) {
+                        firstError = e
+                    }
+                }
+            }
+            this.openInputStreams.clear()
+            if (let Some(v) <- this.sharedRandomAccessFile) {
+                try {
+                    v.close()
+                } catch (e: Exception) {
+                    if (firstError.isNone()) {
+                        firstError = e
+                    }
+                }
+                this.sharedRandomAccessFile = None
+            }
         }
-        for (i in 0..openInputStreams.size) {
-            openInputStreams[i].close()
-        }
-        this.openInputStreams.clear()
         if (let Some(v) <- this.executorService) {
-            v.close()
-        } 
-        this.isClose = true
+            try {
+                v.close()
+            } catch (e: Exception) {
+                if (firstError.isNone()) {
+                    firstError = e
+                }
+            }
+        }
+        if (let Some(e) <- firstError) {
+            throw e
+        }
     }
 
     public func isClosed(): Bool {

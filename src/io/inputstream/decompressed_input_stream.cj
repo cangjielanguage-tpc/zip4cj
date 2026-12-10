@@ -1,6 +1,3 @@
-/*
- * Copyright (c) Huawei Technologies Co., Ltd. 2022-2024. All rights reserved.
- */
 package zip4cj.io.inputstream
 
 abstract class DecompressedInputStream <: InputStream & Resource {
@@ -40,5 +37,9 @@ abstract class DecompressedInputStream <: InputStream & Resource {
 
     protected func getLastReadRawDataCache(): Array<Byte> {
         return cipherInputStream.getLastReadRawDataCache()
+    }
+
+    protected func getLastReadRawDataCacheLen(): Int64 {
+        return cipherInputStream.getLastReadRawDataCacheLen()
     }
 }
