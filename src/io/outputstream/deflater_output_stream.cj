@@ -1,59 +1,77 @@
-/*
- * Copyright (c) Huawei Technologies Co., Ltd. 2022-2024. All rights reserved.
- */
 package zip4cj.io.outputstream
 
-enum OUTPUT <: OutputStream & Resource {
-    | DEFLATE(Zlib4cjDeflaterOutputStream)
-    | BUFFER(BufferedOutputStream<ICipherOutputStream>)
-
-    public func write(b: Array<UInt8>): Unit {
-        match(this) {
-            case DEFLATE(v) => v.write(b)
-            case BUFFER(v) => v.write(b)
-        }
-    } 
-
-    public func close(): Unit {
-        match(this) {
-            case DEFLATE(v) => v.close()
-            case BUFFER(v) => v.close()
-        }
-    }
-
-    public func isClosed(): Bool {
-        match(this) {
-            case DEFLATE(v) => false
-            case BUFFER(v) => v.isClosed()
-        }
-    }
-
-    public func flush(): Unit {
-        match(this) {
-            case DEFLATE(v) => v.flush()
-            case BUFFER(v) => v.flush()
-        }
-    }
-}
-
 class DeflaterOutputStream <: CompressedOutputStream {
-    var deflater: OUTPUT
+    // level=0 (STORE): plain buffering around the cipher stream, no compressor.
+    private var deflater1: BufferedOutputStream<ICipherOutputStream> = unsafe { zeroValue<BufferedOutputStream<ICipherOutputStream>>() }
+    // level>0: the zlib4cj deflate engine, reused across entries via
+    // resetForEntry (window/hash/table stay resident through deflateReset).
+    private var deflater2: Zlib4cjDeflaterOutputStream = unsafe { zeroValue<Zlib4cjDeflaterOutputStream>() }
+    private var compressionLevel: CompressionLevel
+    private var level: Int64
+
     public init(cipherOutputStream: ICipherOutputStream, compressionLevel: CompressionLevel, bufferSize: Int64) {
         super(cipherOutputStream)
-        let level = Int64(compressionLevel.getLevel())
-        this.deflater = if (level == 0) {
-            OUTPUT.BUFFER(BufferedOutputStream<ICipherOutputStream>(cipherOutputStream))
+        this.compressionLevel = compressionLevel
+        this.level = Int64(compressionLevel.getLevel())
+        if (this.level == 0) {
+            this.deflater1 = BufferedOutputStream<ICipherOutputStream>(cipherOutputStream)
         } else {
-            OUTPUT.DEFLATE(Zlib4cjDeflaterOutputStream(cipherOutputStream, bufferSize: bufferSize, level: level))
+            this.deflater2 = Zlib4cjDeflaterOutputStream(cipherOutputStream, bufferSize: bufferSize, level: level)
         }
     }
 
     public func write(b: Array<UInt8>): Unit {
-        this.deflater.write(b)
+        if (this.level == 0) {
+            this.deflater1.write(b)
+        } else {
+            this.deflater2.write(b)
+        }
     }
 
+    /**
+     * Finish the current entry's compressed stream (EOB marker) so the
+     * compressor sits at a clean end-of-stream state, then let the cipher
+     * layer close this entry. We deliberately do NOT close the compression
+     * engine here — it is reused across entries via resetForEntry, saving
+     * a full deflateInit2 (window/hash/tree allocation) per entry.
+     */
     public func closeEntry(): Unit {
-        this.deflater.close()
+        if (this.level == 0) {
+            this.deflater1.flush()
+        } else {
+            this.deflater2.finish()
+        }
         super.closeEntry()
+    }
+
+    public func resetForEntry(newCipherOutputStream: ICipherOutputStream): Unit {
+        if (this.level == 0) {
+            // STORE has no engine: flush pending bytes and rewrap the new
+            // cipher stream.
+            this.deflater1.flush()
+            this.deflater1 = BufferedOutputStream<ICipherOutputStream>(newCipherOutputStream)
+        } else {
+            this.deflater2.resetForEntry(newCipherOutputStream)
+        }
+        super.resetForEntry(newCipherOutputStream)
+    }
+
+    /**
+     * Final teardown: finish the deflate stream, close the cipher layer and
+     * release the compression engine (deflateEnd). Only called by
+     * ZipOutputStream.close() at archive end.
+     */
+    public func close(): Unit {
+        if (this.level == 0) {
+            this.deflater1.close()
+        } else {
+            this.deflater2.close()
+        }
+        super.close()
+    }
+
+    public func canReuseFor(zipParameters: ZipParameters): Bool {
+        return zipParameters.getCompressionMethod() == CompressionMethod.DEFLATE &&
+            Int64(zipParameters.getCompressionLevel().getLevel()) == this.level
     }
 }

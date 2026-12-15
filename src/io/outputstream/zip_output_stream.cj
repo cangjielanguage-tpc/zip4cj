@@ -52,6 +52,8 @@ public class ZipOutputStream <: OutputStream & Resource {
         var clonedZipParameters: ZipParameters = cloneAndPrepareZipParameters(zipParameters)
         initializeAndWriteFileHeader(clonedZipParameters)
 
+        this.uncompressedSizeForThisEntry = 0
+        this.crc32.reset()
         compressedOutputStream = initializeCompressedOutputStream(clonedZipParameters)
         this.compressedOutputStreamInit = true
         this.entryClosed = false
@@ -91,7 +93,9 @@ public class ZipOutputStream <: OutputStream & Resource {
         if (localFileHeader.getOrThrow().isDataDescriptorExists()) {
             headerWriter.writeExtendedLocalHeader(localFileHeader, countingOutputStream)
         }
-        reset()
+        // Mark entry closed; compressor stays finished and will be reset
+        // (or rebuilt) on the next putNextEntry call when we know whether
+        // the compression parameters change.
         this.entryClosed = true
         return fileHeader.getOrThrow()
     }
@@ -99,6 +103,12 @@ public class ZipOutputStream <: OutputStream & Resource {
     public func close(): Unit {
         if (!this.entryClosed) {
             closeEntry()
+        }
+        // Final close: tear down the compressor stack. It stays alive across
+        // entries via the reuse path in initializeCompressedOutputStream and
+        // is only released here at archive end.
+        if (this.compressedOutputStreamInit) {
+            this.compressedOutputStream.close()
         }
         zipModel.getEndOfCentralDirectoryRecord().setOffsetOfStartOfCentralDirectory(
             countingOutputStream.getNumberOfBytesWritten())
@@ -123,16 +133,23 @@ public class ZipOutputStream <: OutputStream & Resource {
         headerWriter.writeLocalFileHeader(zipModel, localFileHeader.getOrThrow(), countingOutputStream)
     }
 
-    func reset(): Unit {
-        this.checkCompressedOutputStream()
-        uncompressedSizeForThisEntry = 0
-        crc32.reset()
-        compressedOutputStream.close()
-    }
-
     func initializeCompressedOutputStream(zipParameters: ZipParameters): CompressedOutputStream {
-        var zipEntryOutputStream: ZipEntryOutputStream = ZipEntryOutputStream(this.countingOutputStream)
-        var cipherOutputStream: ICipherOutputStream = initializeCipherOutputStream(zipEntryOutputStream, zipParameters)
+        let newZipEntryOutputStream = ZipEntryOutputStream(this.countingOutputStream)
+        let cipherOutputStream = initializeCipherOutputStream(newZipEntryOutputStream, zipParameters)
+        // Reuse the compressor stack across entries when the incoming entry
+        // is compatible (same method/level): this keeps the zlib Deflate
+        // instance alive via deflateReset() instead of paying a full
+        // deflateInit2 (window/hash/tree re-allocation) plus wrapper-object
+        // churn for every entry. Incompatible entries tear the stack down
+        // and rebuild it.
+        if (this.compressedOutputStreamInit &&
+            this.compressedOutputStream.canReuseFor(zipParameters)) {
+            this.compressedOutputStream.resetForEntry(cipherOutputStream)
+            return this.compressedOutputStream
+        }
+        if (this.compressedOutputStreamInit) {
+            this.compressedOutputStream.close()
+        }
         return initializeCompressedOutputStream(cipherOutputStream, zipParameters)
     }
 

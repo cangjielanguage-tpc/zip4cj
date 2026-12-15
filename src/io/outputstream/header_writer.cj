@@ -11,58 +11,100 @@ public class HeaderWriter {
     private let rawIO = RawIO()
     private let longBuff = Array<Byte>(8, repeat: 0)
     private let intBuff = Array<Byte>(4, repeat: 0)
+    // Reusable buffer for the non-zip64 data descriptor (16 bytes), assembled
+    // in place and written with a single call.
+    private let fixedDataDescriptor = Array<Byte>(16, repeat: 0)
 
     public func writeLocalFileHeader(
         zipModel: ZipModel,
         localFileHeader: LocalFileHeader,
         outputStream: OutputStream
     ) {
-        let byteArrayOutputStream = ByteBuffer()
-        rawIO.writeIntLittleEndian(byteArrayOutputStream, Int32(localFileHeader.getSignature().getOrThrow().getValue()))
-        rawIO.writeShortLittleEndian(byteArrayOutputStream, localFileHeader.getVersionNeededToExtract())
+        // Assemble the whole header into one exactly-sized array (fixed part,
+        // file name, zip64 and AES extra records) and write it with a single
+        // call — no intermediate ByteBuffer, no bytes() copy.
+        var fileNameBytes = InternalZipConstants.NULL_BYTE_ARRAY
+        if (Zip4cjUtil.isStringNotNullAndNotEmpty(localFileHeader.getFileName())) {
+            fileNameBytes = HeaderUtil.getBytesFromString(localFileHeader.getFileName().getOrThrow())
+        }
+
+        var writeZip64Header = localFileHeader.getCompressedSize() >= InternalZipConstants.ZIP_64_SIZE_LIMIT ||
+            localFileHeader.getUncompressedSize() >= InternalZipConstants.ZIP_64_SIZE_LIMIT
+
+        var vendorBytes = InternalZipConstants.NULL_BYTE_ARRAY
+        if (localFileHeader.getAesExtraDataRecord().isSome()) {
+            vendorBytes = HeaderUtil.getBytesFromString(
+                localFileHeader.getAesExtraDataRecord().getOrThrow().getVendorID())
+        }
+
+        var total: Int64 = 30 + Int64(fileNameBytes.size)
+        if (writeZip64Header) {
+            total += Int64(ZIP64_EXTRA_DATA_RECORD_SIZE_LFH) + 4 // 4 for signature + size of record
+        }
+        if (localFileHeader.getAesExtraDataRecord().isSome()) {
+            // AES record: signature(2) + dataSize(2) + version(2) + vendor +
+            // strength(1) + method(2)
+            total += 9 + Int64(vendorBytes.size)
+        }
+
+        let out = Array<Byte>(total, repeat: 0)
+        rawIO.writeIntLittleEndian(out, 0, Int32(localFileHeader.getSignature().getOrThrow().getValue()))
+        rawIO.writeShortLittleEndian(out, 4, localFileHeader.getVersionNeededToExtract())
         if (let Some(v) <- localFileHeader.getGeneralPurposeFlag()) {
-            byteArrayOutputStream.write(v)
+            out[6] = v[0]
+            out[7] = v[1]
         } else {
             throw NoneValueException("cannot read the array length because array is None")
         }
         rawIO.writeShortLittleEndian(
-            byteArrayOutputStream,
+            out,
+            8,
             localFileHeader.getCompressionMethod().getOrThrow().getCode()
         )
         rawIO.writeLongLittleEndian(longBuff, 0, localFileHeader.getLastModifiedTime())
-        byteArrayOutputStream.write(longBuff[0..4])
+        out[10] = longBuff[0]
+        out[11] = longBuff[1]
+        out[12] = longBuff[2]
+        out[13] = longBuff[3]
 
         rawIO.writeLongLittleEndian(longBuff, 0, localFileHeader.getCrc())
-        byteArrayOutputStream.write(longBuff[0..4])
-
-        var writeZip64Header = localFileHeader.getCompressedSize() >= InternalZipConstants.ZIP_64_SIZE_LIMIT ||
-            localFileHeader.getUncompressedSize() >= InternalZipConstants.ZIP_64_SIZE_LIMIT
+        out[14] = longBuff[0]
+        out[15] = longBuff[1]
+        out[16] = longBuff[2]
+        out[17] = longBuff[3]
 
         if (writeZip64Header) {
             rawIO.writeLongLittleEndian(longBuff, 0, InternalZipConstants.ZIP_64_SIZE_LIMIT)
 
             //Set the uncompressed size to ZipConstants.InternalZipConstants.ZIP_64_SIZE_LIMIT as
             //these values will be stored in Zip64 extra record
-            byteArrayOutputStream.write(longBuff[0..4])
-            byteArrayOutputStream.write(longBuff[0..4])
+            out[18] = longBuff[0]
+            out[19] = longBuff[1]
+            out[20] = longBuff[2]
+            out[21] = longBuff[3]
+            out[22] = longBuff[0]
+            out[23] = longBuff[1]
+            out[24] = longBuff[2]
+            out[25] = longBuff[3]
 
             zipModel.setZip64Format(true)
             localFileHeader.setWriteCompressedSizeInZip64ExtraRecord(true)
         } else {
             rawIO.writeLongLittleEndian(longBuff, 0, localFileHeader.getCompressedSize())
-            byteArrayOutputStream.write(longBuff[0..4])
+            out[18] = longBuff[0]
+            out[19] = longBuff[1]
+            out[20] = longBuff[2]
+            out[21] = longBuff[3]
 
             rawIO.writeLongLittleEndian(longBuff, 0, localFileHeader.getUncompressedSize())
-            byteArrayOutputStream.write(longBuff[0..4])
+            out[22] = longBuff[0]
+            out[23] = longBuff[1]
+            out[24] = longBuff[2]
+            out[25] = longBuff[3]
 
             localFileHeader.setWriteCompressedSizeInZip64ExtraRecord(false)
         }
-
-        var fileNameBytes = InternalZipConstants.NULL_BYTE_ARRAY
-        if (Zip4cjUtil.isStringNotNullAndNotEmpty(localFileHeader.getFileName())) {
-            fileNameBytes = HeaderUtil.getBytesFromString(localFileHeader.getFileName().getOrThrow())
-        }
-        rawIO.writeShortLittleEndian(byteArrayOutputStream, Int32(fileNameBytes.size))
+        rawIO.writeShortLittleEndian(out, 26, Int32(fileNameBytes.size))
 
         var extraFieldLength: Int32 = 0
         if (writeZip64Header) {
@@ -71,10 +113,13 @@ public class HeaderWriter {
         if (localFileHeader.getAesExtraDataRecord().isSome()) {
             extraFieldLength += Int32(AES_EXTRA_DATA_RECORD_SIZE)
         }
-        rawIO.writeShortLittleEndian(byteArrayOutputStream, extraFieldLength)
+        rawIO.writeShortLittleEndian(out, 28, extraFieldLength)
+
+        var pos: Int64 = 30
 
         if (fileNameBytes.size > 0) {
-            byteArrayOutputStream.write(fileNameBytes)
+            fileNameBytes.copyTo(out, 0, pos, Int64(fileNameBytes.size))
+            pos += Int64(fileNameBytes.size)
         }
 
         //Zip64 should be the first extra data record that should be written
@@ -83,31 +128,38 @@ public class HeaderWriter {
         //has to be modified as well
         if (writeZip64Header) {
             rawIO.writeShortLittleEndian(
-                byteArrayOutputStream,
+                out,
+                pos,
                 Int32(HeaderSignature.ZIP64_EXTRA_FIELD_SIGNATURE.getValue())
             )
-            rawIO.writeShortLittleEndian(byteArrayOutputStream, Int32(ZIP64_EXTRA_DATA_RECORD_SIZE_LFH))
-            rawIO.writeLongLittleEndian(byteArrayOutputStream, localFileHeader.getUncompressedSize())
-            rawIO.writeLongLittleEndian(byteArrayOutputStream, localFileHeader.getCompressedSize())
+            pos += 2
+            rawIO.writeShortLittleEndian(out, pos, Int32(ZIP64_EXTRA_DATA_RECORD_SIZE_LFH))
+            pos += 2
+            rawIO.writeLongLittleEndian(out, pos, localFileHeader.getUncompressedSize())
+            pos += 8
+            rawIO.writeLongLittleEndian(out, pos, localFileHeader.getCompressedSize())
+            pos += 8
         }
 
-        if (let Some(aesExtraDataRecord) <- localFileHeader.getAesExtraDataRecord()) {
+        if (localFileHeader.getAesExtraDataRecord().isSome()) {
+            let aesExtraDataRecord = localFileHeader.getAesExtraDataRecord().getOrThrow()
             rawIO.writeShortLittleEndian(
-                byteArrayOutputStream,
+                out,
+                pos,
                 Int32(aesExtraDataRecord.getSignature().getOrThrow().getValue())
             )
-            rawIO.writeShortLittleEndian(byteArrayOutputStream, Int32(aesExtraDataRecord.getDataSize()))
-            rawIO.writeShortLittleEndian(byteArrayOutputStream, aesExtraDataRecord.getAesVersion().getVersionNumber())
-            byteArrayOutputStream.write(HeaderUtil.getBytesFromString(aesExtraDataRecord.getVendorID()))
-
-            var aesStrengthBytes = Array<Byte>(1, repeat: 0)
-            aesStrengthBytes[0] = UInt8(aesExtraDataRecord.getAesKeyStrength().getRawCode())
-            byteArrayOutputStream.write(aesStrengthBytes)
-
-            rawIO.writeShortLittleEndian(byteArrayOutputStream, aesExtraDataRecord.getCompressionMethod().getCode())
+            pos += 2
+            rawIO.writeShortLittleEndian(out, pos, Int32(aesExtraDataRecord.getDataSize()))
+            pos += 2
+            rawIO.writeShortLittleEndian(out, pos, aesExtraDataRecord.getAesVersion().getVersionNumber())
+            pos += 2
+            vendorBytes.copyTo(out, 0, pos, Int64(vendorBytes.size))
+            pos += Int64(vendorBytes.size)
+            out[pos] = UInt8(aesExtraDataRecord.getAesKeyStrength().getRawCode())
+            pos += 1
+            rawIO.writeShortLittleEndian(out, pos, aesExtraDataRecord.getCompressionMethod().getCode())
         }
-        let bytes = byteArrayOutputStream.bytes()
-        outputStream.write(bytes)
+        outputStream.write(out)
     }
 
     @OverflowWrapping
@@ -115,23 +167,41 @@ public class HeaderWriter {
         if (localFileHeader.isNone()) {
             throw ZipException("input parameters is None, cannot write extended local header")
         }
-        let byteArrayOutputStream = ByteBuffer()
-        rawIO.writeIntLittleEndian(byteArrayOutputStream, Int32(HeaderSignature.EXTRA_DATA_RECORD.getValue()))
-
-        rawIO.writeLongLittleEndian(longBuff, 0, localFileHeader.getOrThrow().getCrc())
-        byteArrayOutputStream.write(longBuff[0..4])
-
         if (localFileHeader.getOrThrow().isWriteCompressedSizeInZip64ExtraRecord()) {
-            rawIO.writeLongLittleEndian(byteArrayOutputStream, localFileHeader.getOrThrow().getCompressedSize())
-            rawIO.writeLongLittleEndian(byteArrayOutputStream, localFileHeader.getOrThrow().getUncompressedSize())
+            // Zip64 descriptor carries 8-byte sizes (24 bytes total).
+            let d64 = Array<Byte>(24, repeat: 0)
+            rawIO.writeIntLittleEndian(d64, 0, Int32(HeaderSignature.EXTRA_DATA_RECORD.getValue()))
+            rawIO.writeLongLittleEndian(longBuff, 0, localFileHeader.getOrThrow().getCrc())
+            d64[4] = longBuff[0]
+            d64[5] = longBuff[1]
+            d64[6] = longBuff[2]
+            d64[7] = longBuff[3]
+            rawIO.writeLongLittleEndian(d64, 8, localFileHeader.getOrThrow().getCompressedSize())
+            rawIO.writeLongLittleEndian(d64, 16, localFileHeader.getOrThrow().getUncompressedSize())
+            outputStream.write(d64)
         } else {
+            let descriptor = fixedDataDescriptor
+            rawIO.writeIntLittleEndian(descriptor, 0, Int32(HeaderSignature.EXTRA_DATA_RECORD.getValue()))
+
+            rawIO.writeLongLittleEndian(longBuff, 0, localFileHeader.getOrThrow().getCrc())
+            descriptor[4] = longBuff[0]
+            descriptor[5] = longBuff[1]
+            descriptor[6] = longBuff[2]
+            descriptor[7] = longBuff[3]
+
             rawIO.writeLongLittleEndian(longBuff, 0, localFileHeader.getOrThrow().getCompressedSize())
-            byteArrayOutputStream.write(longBuff[0..4])
+            descriptor[8] = longBuff[0]
+            descriptor[9] = longBuff[1]
+            descriptor[10] = longBuff[2]
+            descriptor[11] = longBuff[3]
 
             rawIO.writeLongLittleEndian(longBuff, 0, localFileHeader.getOrThrow().getUncompressedSize())
-            byteArrayOutputStream.write(longBuff[0..4])
+            descriptor[12] = longBuff[0]
+            descriptor[13] = longBuff[1]
+            descriptor[14] = longBuff[2]
+            descriptor[15] = longBuff[3]
+            outputStream.write(descriptor)
         }
-        outputStream.write(byteArrayOutputStream.bytes())
     }
 
     public func finalizeZipFile(zipModel: ZipModel, outputStream: OutputStream): Unit {

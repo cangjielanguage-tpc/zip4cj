@@ -30,4 +30,24 @@ open class CompressedOutputStream <: OutputStream & Resource {
     }
 
     public open func flush(): Unit {}
+
+    /**
+     * Whether this stream can be reconfigured (resetForEntry) for an entry
+     * with the given parameters instead of being rebuilt. Overridden by
+     * DeflaterOutputStream (method DEFLATE + same level) and
+     * StoreOutputStream (method STORE).
+     */
+    public open func canReuseFor(zipParameters: ZipParameters): Bool {
+        return false
+    }
+
+    /**
+     * Reconfigure the compressed stream for a new entry without destroying
+     * it: swap in the freshly created cipher layer. Subclasses override to
+     * also reset their compression engine (Deflate deflateReset, ...).
+     */
+    public open func resetForEntry(newCipherOutputStream: ICipherOutputStream): Unit {
+        cipherOutputStream.close()
+        cipherOutputStream = newCipherOutputStream
+    }
 }
