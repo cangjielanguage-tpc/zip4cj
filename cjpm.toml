@@ -11,14 +11,20 @@
     [target.x86_64-linux-ohos.bin-dependencies]
       path-option = [ "${X86_64_OHOS_LIBS}", "${X86_64_OHOS_MACRO_LIBS}", "${X86_64_OHOS_KIT_LIBS}", "${CANGJIE_STDX_PATH}/linux_ohos_x86_64_llvm/dynamic/stdx" ]
   [target.x86_64-unknown-windows-gnu]
+    link-option = "-L src/io/outputstream/native -lzlib_ffi -lz"
     [target.x86_64-unknown-windows-gnu.bin-dependencies]
       path-option = [ "${X86_64_LIBS}", "${X86_64_MACRO_LIBS}", "${CANGJIE_STDX_PATH}/windows_x86_64_llvm/dynamic/stdx" ]
       [target.x86_64-unknown-windows-gnu.bin-dependencies.package-option]
   [target.x86_64-unknown-linux-gnu]
-    link-option = "-z relro -z now -z noexecstack"
+    link-option = "-z relro -z now -z noexecstack -L src/io/outputstream/native -lzlib_ffi -l:libz.so.1"
     [target.x86_64-unknown-linux-gnu.bin-dependencies]
       path-option = [ "${CANGJIE_STDX_PATH}/linux_x86_64_llvm/dynamic/stdx" ]
+  [target.aarch64-unknown-linux-gnu]
+    link-option = "-z relro -z now -z noexecstack -L src/io/outputstream/native -lzlib_ffi -l:libz.so.1"
+    [target.aarch64-unknown-linux-gnu.bin-dependencies]
+      path-option = [ "${CANGJIE_STDX_PATH}/linux_aarch64_llvm/dynamic/stdx" ]
   [target.x86_64-w64-mingw32]
+    link-option = "-L src/io/outputstream/native -lzlib_ffi -lz"
     [target.x86_64-w64-mingw32.bin-dependencies]
       path-option = [ "${CANGJIE_STDX_PATH}/windows_x86_64_llvm/dynamic/stdx" ]
   [target.arch64-apple-darwin]

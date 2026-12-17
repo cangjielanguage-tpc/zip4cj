@@ -1,0 +1,5 @@
+# 机器本地产物, 架构相关, 不入库 (换机器/换架构后由 build.sh / build.bat 重出):
+zlib_ffi*.o
+libzlib_ffi.a
+# 例外: 架构标记副本 libzlib_ffi_x86_64.a / libzlib_ffi_aarch64.a 可随源码入库,
+# 供对应架构环境免编译取用 (epub4cj/build.cj stageZipNativeLibs 自动选择)。

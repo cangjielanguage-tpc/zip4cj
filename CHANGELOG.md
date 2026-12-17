@@ -6,6 +6,7 @@
 - 归档修改操作(addFile/addFiles/addFolder/addStream/removeFile(s)/setComment/mergeSplitFiles)前使缓存的共享只读句柄失效，重写后 getInputStream() 读取新文件内容
 - getInputStream() 打开条目流时周期性清理注册表中已关闭的流，避免大量 getInputStream()/close() 循环下内存线性增长；截断归档失败路径保证 splitInputStream 关闭(createZipInputStream 的 catch 纳入 ZipException)
 - 修复 inflater pushback 回退切片：按最近一次原始读批长度截取
+- 输出流 DEFLATE 引擎替换为系统 C zlib（Linux x86_64 通过 libz FFI 直驱，胶水层补 deflateReset 支持跨条目引擎复用；其余平台沿用 zlib4cj 仓颉引擎），压缩吞吐显著提升
 - ELF 目标(linux-gnu/linux-ohos)链接加固 -z relro -z now -z noexecstack
 
 ## 1.0.9
