@@ -39,6 +39,27 @@ public class HeaderUtil {
         return string.toArray()
     }
 
+    // UTF-8 byte length without allocating/encoding the whole string. Used
+    // where only the encoded size is needed (e.g. the central-directory
+    // fileNameLength field): the previous implementation called
+    // getBytesFromString and threw the encoded copy away.
+    public static func utf8ByteLength(s: String): Int64 {
+        var n: Int64 = 0
+        for (r in s) {
+            let v = UInt32(r)
+            if (v < 0x80) {
+                n += 1
+            } else if (v < 0x800) {
+                n += 2
+            } else if (v < 0x10000) {
+                n += 3
+            } else {
+                n += 4
+            }
+        }
+        return n
+    }
+
     public static func getOffsetStartOfCentralDirectory(zipModel: ZipModel): Int64 {
         if (zipModel.isZip64Format()) {
             return zipModel.getZip64EndOfCentralDirectoryRecord().getOffsetStartCentralDirectoryWRTStartDiskNumber()

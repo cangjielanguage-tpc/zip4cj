@@ -17,7 +17,10 @@ public class UnzipUtil {
                 throw ZipException("Could not locate local file header for corresponding file header")
             }
             return zipInputStream
-        } catch (e: IOException | ZipIOException) {
+        } catch (e: IOException | ZipIOException | ZipException) {
+            // ZipException included: LFH parse failures on truncated archives
+            // throw ZipException too (e.g. "Could not fill buffer"), and the
+            // split stream must not be left open behind a failed lookup.
             if (let Some(v) <- splitInputStream) {
                 v.close()
             }

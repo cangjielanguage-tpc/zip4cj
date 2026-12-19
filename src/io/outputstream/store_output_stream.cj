@@ -7,4 +7,8 @@ class StoreOutputStream <: CompressedOutputStream {
     public init(cipherOutputStream: ICipherOutputStream) {
         super(cipherOutputStream)
     }
+
+    public func canReuseFor(zipParameters: ZipParameters): Bool {
+        return zipParameters.getCompressionMethod() == CompressionMethod.STORE
+    }
 }

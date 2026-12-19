@@ -7,6 +7,28 @@ package zip4cj.util
 // t[k][i] = t[0][t[k-1][i] & 0xFF] ^ (t[k-1][i] >> 8).
 let CRC_TABLES: Array<UInt32> = initCrcTables()
 
+/* Raw copy of the tables: the hot loop does eight lookups per eight input
+ * bytes, and the managed-array reads carried bounds checks on every one of
+ * them. The copy is populated once at package init and never freed
+ * (process lifetime); the values are identical to CRC_TABLES. */
+@C
+foreign func malloc(size: UIntNative): CPointer<UInt8>
+
+let CRC_TABLES_RAW: CPointer<UInt32> = initCrcTablesRaw()
+
+func initCrcTablesRaw(): CPointer<UInt32> {
+    let p = unsafe { CPointer<UInt32>(malloc(UIntNative(2048) * 4)) }
+    if (p.isNull()) {
+        // Package-init allocation failure: fail fast with a clear error
+        // instead of segfaulting on the first table write.
+        throw Exception("CRC_TABLES_RAW: native table allocation failed")
+    }
+    for (i in 0..2048) {
+        unsafe { p.write(i, CRC_TABLES[i]) }
+    }
+    return p
+}
+
 func initCrcTables(): Array<UInt32> {
     let t = Array<UInt32>(2048, repeat: 0)
     for (i in 0..256) {
@@ -48,26 +70,29 @@ public class CRC32 {
         var remaining: Int64 = len
         // Slicing-by-8 main loop: 8 table lookups and a few XORs per 8 input
         // bytes instead of 8 (shift + lookup + xor) rounds.
-        while (remaining >= 8) {
-            var one: UInt32 = UInt32(buf[pos]) | (UInt32(buf[pos + 1]) << 8) |
-                (UInt32(buf[pos + 2]) << 16) | (UInt32(buf[pos + 3]) << 24)
-            one = one ^ crc
-            let p = pos + 4
-            var acc: UInt32 = CRC_TABLES[7 * 256 + Int64(one & 0xFF)]
-            acc = acc ^ CRC_TABLES[6 * 256 + Int64((one >> 8) & 0xFF)]
-            acc = acc ^ CRC_TABLES[5 * 256 + Int64((one >> 16) & 0xFF)]
-            acc = acc ^ CRC_TABLES[4 * 256 + Int64(one >> 24)]
-            acc = acc ^ CRC_TABLES[3 * 256 + Int64(buf[p])]
-            acc = acc ^ CRC_TABLES[2 * 256 + Int64(buf[p + 1])]
-            acc = acc ^ CRC_TABLES[1 * 256 + Int64(buf[p + 2])]
-            crc = acc ^ CRC_TABLES[Int64(buf[p + 3])]
-            pos += 8
-            remaining -= 8
-        }
-        while (remaining > 0) {
-            crc = (crc >> 8) ^ CRC_TABLES[Int64((UInt8(crc & 0xFF) ^ buf[pos]))]
-            pos++
-            remaining--
+        unsafe {
+            let tables = CRC_TABLES_RAW
+            while (remaining >= 8) {
+                var one: UInt32 = UInt32(buf[pos]) | (UInt32(buf[pos + 1]) << 8) |
+                    (UInt32(buf[pos + 2]) << 16) | (UInt32(buf[pos + 3]) << 24)
+                one = one ^ crc
+                let p = pos + 4
+                var acc: UInt32 = tables.read(7 * 256 + Int64(one & 0xFF))
+                acc = acc ^ tables.read(6 * 256 + Int64((one >> 8) & 0xFF))
+                acc = acc ^ tables.read(5 * 256 + Int64((one >> 16) & 0xFF))
+                acc = acc ^ tables.read(4 * 256 + Int64(one >> 24))
+                acc = acc ^ tables.read(3 * 256 + Int64(buf[p]))
+                acc = acc ^ tables.read(2 * 256 + Int64(buf[p + 1]))
+                acc = acc ^ tables.read(1 * 256 + Int64(buf[p + 2]))
+                crc = acc ^ tables.read(Int64(buf[p + 3]))
+                pos += 8
+                remaining -= 8
+            }
+            while (remaining > 0) {
+                crc = (crc >> 8) ^ tables.read(Int64((UInt8(crc & 0xFF) ^ buf[pos])))
+                pos++
+                remaining--
+            }
         }
         return crc ^ 0xFFFFFFFF
     }

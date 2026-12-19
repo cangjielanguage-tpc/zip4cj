@@ -148,6 +148,8 @@ public class FileHeaderFactory {
     }
 
     private func determineFileNameLength(fileName: String): Int64 {
-        return HeaderUtil.getBytesFromString(fileName).size
+        // Size-only: the previous version encoded the whole file name into a
+        // fresh byte array (allocation + Rune scan) just to read .size.
+        return HeaderUtil.utf8ByteLength(fileName)
     }
 }
